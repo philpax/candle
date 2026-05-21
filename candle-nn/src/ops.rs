@@ -130,6 +130,7 @@ impl candle::CustomOp1 for Sigmoid {
         let dst = candle::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, layout.shape().clone()))
     }
@@ -378,6 +379,7 @@ impl candle::CustomOp1 for SoftmaxLastDim {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, layout.shape().clone()))
     }
@@ -568,6 +570,7 @@ impl candle::CustomOp2 for RmsNorm {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, l1.shape().clone()))
     }
@@ -809,6 +812,7 @@ impl candle::CustomOp3 for LayerNorm {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, l1.shape().clone()))
     }

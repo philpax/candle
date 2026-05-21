@@ -161,6 +161,7 @@ impl crate::CustomOp1 for ArgSort {
         let dst = crate::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, layout.shape().clone()))
     }

@@ -1192,6 +1192,93 @@ fn slice_src_and_dst<'a, T>(
 pub struct CudaStorage {
     pub slice: CudaStorageSlice,
     pub device: CudaDevice,
+    /// When `true`, the underlying CUDA allocation is owned by an external
+    /// caller (e.g. another framework sharing the same CUcontext) and **must
+    /// not** be freed when this `CudaStorage` is dropped.
+    ///
+    /// Only set by [`Tensor::from_cuda_ptr_unsafe`] /
+    /// [`CudaStorage::from_cuda_ptr_unsafe`]. All ordinary Candle allocation
+    /// paths leave this `false`, preserving the existing free-on-drop
+    /// semantics.
+    pub borrowed: bool,
+}
+
+impl Drop for CudaStorage {
+    fn drop(&mut self) {
+        if !self.borrowed {
+            return;
+        }
+        // The storage wraps an externally-owned device pointer. We must
+        // bypass `CudaSlice::drop` so that `cuMemFree` is not called on a
+        // buffer we don't own.
+        //
+        // Strategy: bitwise-read the slice out of the struct, replace the
+        // slot with a sentinel `CudaSlice` that wraps a null device pointer
+        // (cuMemFree on null is documented to be a no-op / soft error),
+        // then consume the read value via `leak()` so its destructor never
+        // runs.
+        //
+        // SAFETY:
+        // - `&mut self.slice` is a valid pointer for the lifetime of this
+        //   Drop call.
+        // - We immediately overwrite the slot before drop glue runs on the
+        //   field, so the original bits are never dropped twice.
+        // - `upgrade_device_ptr(0, 0)` is sound for `len == 0`: zero bytes
+        //   are read or written and the eventual `cuMemFree(0)` is a no-op.
+        // - `CudaSlice::leak` consumes the original slice without freeing
+        //   the underlying allocation, which is exactly what we need.
+        unsafe {
+            let slice_ptr: *mut CudaStorageSlice = &mut self.slice;
+            let owned = std::ptr::read(slice_ptr);
+            let stream = self.device.cuda_stream();
+            let sentinel = CudaStorageSlice::U8(stream.upgrade_device_ptr::<u8>(0, 0));
+            std::ptr::write(slice_ptr, sentinel);
+            match owned {
+                CudaStorageSlice::U8(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::U32(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::I16(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::I32(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::I64(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::BF16(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F16(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F32(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F64(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F8E4M3(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F6E2M3(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F6E3M2(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F4(s) => {
+                    let _ = s.leak();
+                }
+                CudaStorageSlice::F8E8M0(s) => {
+                    let _ = s.leak();
+                }
+            }
+        }
+    }
 }
 
 pub trait CudaDType: Sized {
@@ -1229,7 +1316,11 @@ macro_rules! cuda_dtype {
 
             fn wrap_cuda_slice(slice: CudaSlice<Self>, device: CudaDevice) -> CudaStorage {
                 let slice = CudaStorageSlice::$dtype(slice);
-                CudaStorage { slice, device }
+                CudaStorage {
+                    slice,
+                    device,
+                    borrowed: false,
+                }
             }
         }
     };
@@ -1248,6 +1339,94 @@ cuda_dtype!(float8::F8E4M3, F8E4M3);
 impl CudaStorage {
     pub fn wrap_cuda_slice<T: CudaDType>(slice: CudaSlice<T>, device: CudaDevice) -> CudaStorage {
         T::wrap_cuda_slice(slice, device)
+    }
+
+    /// Construct a non-owning `CudaStorage` that wraps an externally-managed
+    /// CUDA allocation.
+    ///
+    /// The returned storage refers to `device_ptr` with the given `dtype` and
+    /// `elem_count`. **No allocation, copy, or synchronization is performed.**
+    /// Dropping the storage (or any `Tensor` built on top of it) will NOT
+    /// `cuMemFree` the underlying buffer — the original owner retains
+    /// responsibility for the allocation's lifetime.
+    ///
+    /// This is the primitive used by cross-framework GPU interop (e.g.
+    /// adopting a buffer allocated by another tensor library that shares the
+    /// same CUDA context).
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee all of:
+    /// * `device_ptr` is a valid CUDA device pointer allocated on the same
+    ///   `CUcontext` that backs `device`.
+    /// * The allocation contains at least
+    ///   `elem_count * dtype.size_in_bytes()` bytes of memory that is
+    ///   readable for the duration of every use of the returned storage.
+    /// * The allocation outlives the returned `CudaStorage` and every
+    ///   `Tensor` (or clone thereof) derived from it.
+    /// * No other stream concurrently writes to the buffer without proper
+    ///   synchronization against `device`'s stream.
+    /// * The bit pattern of the buffer is a valid value for `dtype` — Candle
+    ///   may read it without further checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dtype` is one of the dummy / unimplemented types
+    /// (`F6E2M3`, `F6E3M2`, `F4`, `F8E8M0`) which have no concrete CudaSlice
+    /// representation.
+    pub unsafe fn from_cuda_ptr_unsafe(
+        device_ptr: u64,
+        elem_count: usize,
+        dtype: DType,
+        device: &CudaDevice,
+    ) -> Result<Self> {
+        let stream = device.cuda_stream();
+        // SAFETY: forwarded from this function's contract — the caller
+        // guarantees `device_ptr` is a valid allocation of at least
+        // `elem_count * dtype.size_in_bytes()` bytes on this context.
+        let slice = match dtype {
+            DType::U8 => {
+                CudaStorageSlice::U8(stream.upgrade_device_ptr::<u8>(device_ptr, elem_count))
+            }
+            DType::U32 => {
+                CudaStorageSlice::U32(stream.upgrade_device_ptr::<u32>(device_ptr, elem_count))
+            }
+            DType::I16 => {
+                CudaStorageSlice::I16(stream.upgrade_device_ptr::<i16>(device_ptr, elem_count))
+            }
+            DType::I32 => {
+                CudaStorageSlice::I32(stream.upgrade_device_ptr::<i32>(device_ptr, elem_count))
+            }
+            DType::I64 => {
+                CudaStorageSlice::I64(stream.upgrade_device_ptr::<i64>(device_ptr, elem_count))
+            }
+            DType::BF16 => {
+                CudaStorageSlice::BF16(stream.upgrade_device_ptr::<bf16>(device_ptr, elem_count))
+            }
+            DType::F16 => {
+                CudaStorageSlice::F16(stream.upgrade_device_ptr::<f16>(device_ptr, elem_count))
+            }
+            DType::F32 => {
+                CudaStorageSlice::F32(stream.upgrade_device_ptr::<f32>(device_ptr, elem_count))
+            }
+            DType::F64 => {
+                CudaStorageSlice::F64(stream.upgrade_device_ptr::<f64>(device_ptr, elem_count))
+            }
+            DType::F8E4M3 => CudaStorageSlice::F8E4M3(
+                stream.upgrade_device_ptr::<float8::F8E4M3>(device_ptr, elem_count),
+            ),
+            DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0 => {
+                return Err(CudaError::InternalError(
+                    "from_cuda_ptr_unsafe: dummy dtypes unsupported",
+                )
+                .into())
+            }
+        };
+        Ok(CudaStorage {
+            slice,
+            device: device.clone(),
+            borrowed: true,
+        })
     }
 
     pub fn as_cuda_slice<T: CudaDType>(&self) -> Result<&CudaSlice<T>> {
@@ -1336,6 +1515,7 @@ impl CudaStorage {
         Ok(Self {
             slice: storage_slice,
             device: dst.clone(),
+            borrowed: false,
         })
     }
 }
@@ -1438,7 +1618,11 @@ impl BackendStorage for CudaStorage {
     fn try_clone(&self, layout: &Layout) -> Result<Self> {
         let slice = Clone.map(&self.slice, self.device(), layout)?;
         let device = self.device.clone();
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn dtype(&self) -> DType {
@@ -1642,43 +1826,68 @@ impl BackendStorage for CudaStorage {
         Ok(Self {
             slice,
             device: dev.clone(),
+            borrowed: false,
         })
     }
 
     fn affine(&self, layout: &Layout, mul: f64, add: f64) -> Result<Self> {
         let device = self.device().clone();
         let slice = Affine(mul, add).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn powf(&self, layout: &Layout, e: f64) -> Result<Self> {
         let device = self.device().clone();
         let slice = Powf(e).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn elu(&self, layout: &Layout, alpha: f64) -> Result<Self> {
         let device = self.device().clone();
         let slice = Elu(alpha).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn reduce_op(&self, op: ReduceOp, layout: &Layout, sum_dims: &[usize]) -> Result<Self> {
         let device = self.device().clone();
         let slice = FastReduce(sum_dims, op).map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn cmp(&self, op: CmpOp, rhs: &Self, lhs_l: &Layout, rhs_l: &Layout) -> Result<Self> {
         let device = self.device().clone();
         let slice = Cmp(op).map(&self.slice, lhs_l, &rhs.slice, rhs_l, &device)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn unary_impl<U: UnaryOpT>(&self, layout: &Layout) -> Result<Self> {
         let device = self.device().clone();
         let slice = U::V.map(&self.slice, &device, layout)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn binary_impl<B: BinaryOpT>(
@@ -1689,7 +1898,11 @@ impl BackendStorage for CudaStorage {
     ) -> Result<Self> {
         let device = self.device().clone();
         let slice = B::V.map(&self.slice, lhs_l, &rhs.slice, rhs_l, &device)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn to_cpu_storage(&self) -> Result<CpuStorage> {
@@ -1755,7 +1968,11 @@ impl BackendStorage for CudaStorage {
     ) -> Result<Self> {
         let device = self.device().clone();
         let slice = WhereCond(self, layout).map(&t.slice, t_l, &f.slice, f_l, &device)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     #[cfg(not(feature = "cudnn"))]
@@ -1771,7 +1988,11 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         if !USE_IM2COL_CONV1D {
             let slice = Conv1D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?;
-            return Ok(Self { slice, device });
+            return Ok(Self {
+                slice,
+                device,
+                borrowed: false,
+            });
         }
 
         let col = Im2Col1D {
@@ -1781,7 +2002,11 @@ impl BackendStorage for CudaStorage {
             padding: params.padding,
         }
         .map(&self.slice, &device, l)?;
-        let col = Self { slice: col, device };
+        let col = Self {
+            slice: col,
+            device,
+            borrowed: false,
+        };
         let l_out = params.l_out();
         let b = params.b_size;
         let n = params.c_out;
@@ -1820,7 +2045,11 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         if !kernel_l.is_contiguous() {
             let slice = Conv1D(params).map(&self.slice, inp_l, &kernel.slice, kernel_l, &device)?;
-            return Ok(Self { slice, device });
+            return Ok(Self {
+                slice,
+                device,
+                borrowed: false,
+            });
         }
         let l_out = params.l_out();
         let dst_el = params.c_out * l_out * params.b_size;
@@ -1877,7 +2106,11 @@ impl BackendStorage for CudaStorage {
             }
             _ => Err(CudaError::InternalError("dtype mismatch in conv1d"))?,
         };
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn conv_transpose1d(
@@ -1936,7 +2169,11 @@ impl BackendStorage for CudaStorage {
         } else {
             ConvTranspose1D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?
         };
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     #[cfg(not(feature = "cudnn"))]
@@ -1952,7 +2189,11 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         if !USE_IM2COL_CONV2D {
             let slice = Conv2D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?;
-            return Ok(Self { slice, device });
+            return Ok(Self {
+                slice,
+                device,
+                borrowed: false,
+            });
         }
 
         let col = Im2Col {
@@ -1963,7 +2204,11 @@ impl BackendStorage for CudaStorage {
             padding: params.padding,
         }
         .map(&self.slice, &device, l)?;
-        let col = Self { slice: col, device };
+        let col = Self {
+            slice: col,
+            device,
+            borrowed: false,
+        };
         let h_out = params.out_h();
         let w_out = params.out_w();
         let b = params.b_size;
@@ -2005,7 +2250,11 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         if !kernel_l.is_contiguous() {
             let slice = Conv2D(params).map(&self.slice, inp_l, &kernel.slice, kernel_l, &device)?;
-            return Ok(Self { slice, device });
+            return Ok(Self {
+                slice,
+                device,
+                borrowed: false,
+            });
         }
         let (out_w, out_h) = (params.out_w(), params.out_h());
         let dst_el = params.c_out * out_w * out_h * params.b_size;
@@ -2062,7 +2311,11 @@ impl BackendStorage for CudaStorage {
             }
             _ => Err(CudaError::InternalError("dtype mismatch in conv2d"))?,
         };
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn conv_transpose2d(
@@ -2075,7 +2328,11 @@ impl BackendStorage for CudaStorage {
         let device = self.device().clone();
         let slice =
             ConvTranspose2D(params).map(&self.slice, l, &kernel.slice, kernel_l, &device)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn avg_pool2d(&self, l: &Layout, k: (usize, usize), stride: (usize, usize)) -> Result<Self> {
@@ -2088,7 +2345,11 @@ impl BackendStorage for CudaStorage {
             op: PoolOp::Avg,
         }
         .map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn max_pool2d(&self, l: &Layout, k: (usize, usize), stride: (usize, usize)) -> Result<Self> {
@@ -2101,7 +2362,11 @@ impl BackendStorage for CudaStorage {
             op: PoolOp::Max,
         }
         .map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn upsample_nearest1d(&self, _: &Layout, _out_sz: usize) -> Result<Self> {
@@ -2111,7 +2376,11 @@ impl BackendStorage for CudaStorage {
     fn upsample_nearest2d(&self, l: &Layout, out_w: usize, out_h: usize) -> Result<Self> {
         let device = self.device().clone();
         let slice = UpsampleNearest2D(out_w, out_h).map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn upsample_bilinear2d(
@@ -2132,18 +2401,30 @@ impl BackendStorage for CudaStorage {
             scale_w_factor: scale_w,
         }
         .map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn index_select(&self, ids: &Self, l: &Layout, ids_l: &Layout, dim: usize) -> Result<Self> {
         let device = self.device().clone();
         let slice = IndexSelect(ids, ids_l, dim).map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
     fn gather(&self, l: &Layout, ids: &Self, ids_l: &Layout, dim: usize) -> Result<Self> {
         let device = self.device().clone();
         let slice = Gather(ids, ids_l, dim).map(&self.slice, &device, l)?;
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
     fn scatter_set(
         &mut self,
@@ -2238,7 +2519,11 @@ impl BackendStorage for CudaStorage {
             _ => Err(CudaError::InternalError("dtype mismatch in matmul op"))?,
         };
         let device = dev.clone();
-        Ok(Self { slice, device })
+        Ok(Self {
+            slice,
+            device,
+            borrowed: false,
+        })
     }
 
     fn copy2d(

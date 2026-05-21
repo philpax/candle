@@ -369,6 +369,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -417,6 +418,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -468,6 +470,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -523,6 +526,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -582,6 +586,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -641,6 +646,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 
@@ -700,6 +706,7 @@ impl BackendDevice for CudaDevice {
         Ok(CudaStorage {
             slice,
             device: self.clone(),
+            borrowed: false,
         })
     }
 

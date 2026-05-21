@@ -162,6 +162,7 @@ impl candle::CustomOp3 for RotaryEmbI {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, l1.shape().clone()))
     }
@@ -445,6 +446,7 @@ impl candle::CustomOp3 for RotaryEmb {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, l1.shape().clone()))
     }
@@ -715,6 +717,7 @@ impl candle::CustomOp3 for RotaryEmbThd {
         let dst = candle::cuda_backend::CudaStorage {
             slice,
             device: dev.clone(),
+            borrowed: false,
         };
         Ok((dst, l1.shape().clone()))
     }

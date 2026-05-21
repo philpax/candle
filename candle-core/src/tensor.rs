@@ -607,6 +607,74 @@ impl Tensor {
         from_storage(storage, shape, op, is_variable)
     }
 
+    /// Construct a CUDA-backed `Tensor` from a raw device pointer **without
+    /// taking ownership** of the underlying allocation.
+    ///
+    /// This is the zero-copy entry point for cross-framework GPU interop: when
+    /// another tensor library (running on the same `CUcontext`) hands Candle a
+    /// device pointer, this constructor wraps it in a `Tensor` with no
+    /// host roundtrip, no `cudaMemcpy`, and no extra synchronization.
+    ///
+    /// The Tensor uses contiguous strides for `shape`. Dropping the Tensor —
+    /// or any clone of it — will **not** call `cuMemFree` on the underlying
+    /// buffer; the original allocator retains responsibility for the
+    /// allocation's lifetime.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee all of:
+    /// * `device_ptr` is a valid CUDA device pointer allocated on the same
+    ///   primary `CUcontext` that backs `device`.
+    /// * `device` is a [`Device::Cuda`]. Passing any other device variant
+    ///   returns an error rather than triggering UB, but the safety contract
+    ///   above is only meaningful in the CUDA case.
+    /// * The allocation contains at least `shape.elem_count() *
+    ///   dtype.size_in_bytes()` bytes of memory that remain readable for the
+    ///   entire lifetime of the returned `Tensor` and every clone derived
+    ///   from it.
+    /// * No other CUDA stream concurrently writes to the buffer without
+    ///   proper synchronization against the stream backing `device`.
+    /// * The bit pattern of the buffer is a valid value for `dtype`; Candle
+    ///   may read it without further validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// * `device` is not a CUDA device.
+    /// * `dtype` is one of the dummy / unimplemented types (`F6E2M3`,
+    ///   `F6E3M2`, `F4`, `F8E8M0`).
+    #[cfg(feature = "cuda")]
+    pub unsafe fn from_cuda_ptr_unsafe<S: Into<Shape>>(
+        device_ptr: u64,
+        shape: S,
+        dtype: crate::DType,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let shape = shape.into();
+        let cuda_device = match device {
+            Device::Cuda(d) => d,
+            _ => {
+                return Err(Error::Msg(
+                    "Tensor::from_cuda_ptr_unsafe: device must be Device::Cuda".to_string(),
+                )
+                .bt())
+            }
+        };
+        // SAFETY: forwarded — caller guarantees `device_ptr` is a valid
+        // allocation of at least `shape.elem_count() * dtype.size_in_bytes()`
+        // bytes on this CUcontext.
+        let cuda_storage = unsafe {
+            crate::cuda_backend::CudaStorage::from_cuda_ptr_unsafe(
+                device_ptr,
+                shape.elem_count(),
+                dtype,
+                cuda_device,
+            )?
+        };
+        let storage = Storage::Cuda(cuda_storage);
+        Ok(from_storage(storage, shape, BackpropOp::none(), false))
+    }
+
     // TODO: Also make an inplace version or a pre-allocated? This could be tricky
     // if this can create cycles in the compute graph.
     binary_op!(add, Add);

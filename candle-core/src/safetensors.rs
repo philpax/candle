@@ -251,6 +251,7 @@ impl Tensor {
                         let storage = crate::cuda_backend::CudaStorage {
                             slice,
                             device: device.clone(),
+                            borrowed: false,
                         };
                         Storage::Cuda(storage)
                     }
@@ -351,6 +352,7 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
             let storage = crate::cuda_backend::CudaStorage {
                 slice,
                 device: device.clone(),
+                borrowed: false,
             };
             Storage::Cuda(storage)
         }
